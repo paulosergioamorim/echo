@@ -1,7 +1,4 @@
 #define _GNU_SOURCE
-#include <arpa/inet.h>
-#include <bits/sockaddr.h>
-#include <bits/types/sigset_t.h>
 #include <errno.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -103,7 +100,8 @@ int socket_setup_opts(int socket) {
     int opt = 1;
     int ret = setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     if (ret == -1) {
-        return ret;
+        perror("setsockopt");
+        return -1;
     }
     return 0;
 }
@@ -164,19 +162,26 @@ void server_echo_client(int client) {
     }
 }
 
-int run() {
+/* Simple close() wrapper to use cleanup attribute to automatic resource cleanup on the exit of the scope */
+void fd_close(int *pfd) {
+    if (pfd) {
+        close(*pfd);
+    }
+}
+
+int main() {
     /*
      * Since  Linux 2.6.27, the type argument serves a second purpose: in addition to specifying a socket type, it
      * may include the bitwise OR of any of the following values, to modify the behavior of socket(): SOCK_NONBLOCK.
      */
-    int server = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int server [[gnu::cleanup(fd_close)]] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if (server == -1) {
-        return server;
+        perror("socket");
+        return EXIT_FAILURE;
     }
     int ret = socket_setup_opts(server);
     if (ret == -1) {
-        close(server);
-        return ret;
+        return EXIT_FAILURE;
     }
 
     int max_addresses = 16;
@@ -188,26 +193,24 @@ int run() {
 
     int n_addresses = parse_addresses(serveraddr, (void *)addresses, max_addresses);
     if (n_addresses == -1) {
-        close(server);
-        return n_addresses;
+        return EXIT_FAILURE;
     }
 
     ret = bind_addresses(server, addresses, n_addresses);
     if (ret == -1) {
-        close(server);
-        return ret;
+        return EXIT_FAILURE;
     }
 
     ret = listen(server, SERVERBACKLOG);
     if (ret == -1) {
-        close(server);
-        return ret;
+        perror("listen");
+        return EXIT_FAILURE;
     }
 
-    int epoll = epoll_create1(0);
+    int epoll [[gnu::cleanup(fd_close)]] = epoll_create1(0);
     if (epoll == -1) {
-        close(server);
-        return epoll;
+        perror("epoll_create1");
+        return EXIT_FAILURE;
     }
 
     struct epoll_event ev = {0};
@@ -215,9 +218,8 @@ int run() {
     ev.events = EPOLLIN | EPOLLET;
     ret = epoll_ctl(epoll, EPOLL_CTL_ADD, server, &ev);
     if (ret == -1) {
-        close(server);
-        close(epoll);
-        return ret;
+        perror("epoll_ctl");
+        return EXIT_FAILURE;
     }
 
     sigset_t mask;
@@ -227,26 +229,22 @@ int run() {
 
     ret = sigprocmask(SIG_BLOCK, &mask, NULL);
     if (ret == -1) {
-        close(server);
-        close(epoll);
-        return ret;
+        perror("sigprocmask");
+        return EXIT_FAILURE;
     }
 
-    int sigfd = signalfd(-1, &mask, SFD_NONBLOCK);
+    int sigfd [[gnu::cleanup(fd_close)]] = signalfd(-1, &mask, SFD_NONBLOCK);
     if (sigfd == -1) {
-        close(server);
-        close(epoll);
-        return ret;
+        perror("signalfd");
+        return EXIT_FAILURE;
     }
 
     ev.data.fd = sigfd;
     ev.events = EPOLLIN | EPOLLET;
     ret = epoll_ctl(epoll, EPOLL_CTL_ADD, sigfd, &ev);
     if (ret == -1) {
-        close(server);
-        close(epoll);
-        close(sigfd);
-        return ret;
+        perror("epoll_ctl");
+        return EXIT_FAILURE;
     }
 
     int exit = 0;
@@ -255,16 +253,26 @@ int run() {
         struct epoll_event events[max_epoll_events];
         int n = epoll_wait(epoll, events, max_epoll_events, -1);
 
+        if (n == -1) {
+            perror("epoll_wait");
+            return EXIT_FAILURE;
+        }
+
         for (int i = 0; i < n; i++) {
             struct epoll_event ev = events[i];
             int eventfd = ev.data.fd;
             int events = ev.events;
-            if (eventfd == server && (events & EPOLLIN)) {
-                server_accept(server, epoll);
-            } if (eventfd == sigfd) {
+            if (eventfd == server) {
+                if (events & EPOLLIN) {
+                    server_accept(server, epoll);
+                }
+                continue;
+            }
+            if (eventfd == sigfd) {
                 exit = 1;
                 break;
-            } else if (eventfd != server) {
+            }
+            if (eventfd != server) {
                 if (events & EPOLLRDHUP) {
                     server_disconnect_client(epoll, eventfd);
                 }
@@ -275,16 +283,5 @@ int run() {
         }
     }
 
-    close(server);
-    close(epoll);
-    close(sigfd);
-    return 0;
-}
-
-int main() {
-    int ret = run();
-    if (ret != 0 && errno != 0) {
-        perror("ERROR");
-    }
-    return 0;
+    return EXIT_SUCCESS;
 }
