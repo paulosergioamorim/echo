@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -140,18 +141,26 @@ void server_accept(int server, int epoll) {
         if (ret == -1) {
             perror("EPOLL_CTL");
         }
+        fprintf(stderr, "Accept client %d\n", client);
     }
 };
+
+void server_disconnect_client(int epoll, int client) {
+    epoll_ctl(epoll, EPOLL_CTL_DEL, client, NULL);
+    close(client);
+    fprintf(stderr, "Disconnect client %d\n", client);
+}
 
 void server_echo_client(int client) {
     int buf_size = 1024;
     char buf[buf_size];
     while (1) {
-        ssize_t bytes_read = read(client, buf, buf_size);
-        if (bytes_read == 0) {
+        ssize_t read_bytes = read(client, buf, buf_size);
+        if (read_bytes <= 0) {
             break;
         }
-        write(client, buf, bytes_read);
+        ssize_t written_bytes = write(client, buf, read_bytes);
+        fprintf(stderr, "Client %d, Write %ld\n", client, written_bytes);
     }
 }
 
@@ -211,25 +220,56 @@ int run() {
         return ret;
     }
 
-    while (1) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGQUIT);
+
+    ret = sigprocmask(SIG_BLOCK, &mask, NULL);
+    if (ret == -1) {
+        close(server);
+        close(epoll);
+        return ret;
+    }
+
+    int sigfd = signalfd(-1, &mask, SFD_NONBLOCK);
+    if (sigfd == -1) {
+        close(server);
+        close(epoll);
+        return ret;
+    }
+
+    ev.data.fd = sigfd;
+    ev.events = EPOLLIN | EPOLLET;
+    ret = epoll_ctl(epoll, EPOLL_CTL_ADD, sigfd, &ev);
+    if (ret == -1) {
+        close(server);
+        close(epoll);
+        close(sigfd);
+        return ret;
+    }
+
+    int exit = 0;
+    while (!exit) {
         int max_epoll_events = 1024;
         struct epoll_event events[max_epoll_events];
-        sigset_t mask;
-        sigemptyset(&mask);
-        sigaddset(&mask, SIGINT);
-        int n = epoll_pwait(epoll, events, max_epoll_events, -1, &mask);
+        int n = epoll_wait(epoll, events, max_epoll_events, -1);
 
         for (int i = 0; i < n; i++) {
             struct epoll_event ev = events[i];
-            if (ev.data.fd == server && (ev.events & EPOLLIN)) {
+            int eventfd = ev.data.fd;
+            int events = ev.events;
+            if (eventfd == server && (events & EPOLLIN)) {
                 server_accept(server, epoll);
-            } else if (ev.data.fd != server) {
-                if (ev.events & EPOLLRDHUP) {
-                    epoll_ctl(epoll, EPOLL_CTL_DEL, ev.data.fd, NULL);
-                    close(ev.data.fd);
+            } if (eventfd == sigfd) {
+                exit = 1;
+                break;
+            } else if (eventfd != server) {
+                if (events & EPOLLRDHUP) {
+                    server_disconnect_client(epoll, eventfd);
                 }
-                if (ev.events & EPOLLIN) {
-                    server_echo_client(ev.data.fd);
+                if (events & EPOLLIN) {
+                    server_echo_client(eventfd);
                 }
             }
         }
@@ -237,6 +277,7 @@ int run() {
 
     close(server);
     close(epoll);
+    close(sigfd);
     return 0;
 }
 
